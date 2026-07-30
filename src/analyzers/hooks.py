@@ -44,7 +44,9 @@ class LayerOutputCollector:
             module_name (str): Название слоя.
         """
         def hook(module, input, output):
-            if isinstance(output, tuple):
+            if module_name == "lm_head":
+                self._layers_outputs[module_name] = output[:, -1, :].detach().cpu()
+            elif isinstance(output, tuple):
                 self._layers_outputs[f"{module_name}_output"] = output[0].detach().cpu()
                 if len(output) > 1 and output[1] is not None:
                     self._layers_outputs[f"{module_name}_weights"] = output[1].detach().cpu()

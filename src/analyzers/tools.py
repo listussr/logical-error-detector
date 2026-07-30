@@ -1,9 +1,13 @@
 import torch
-from typing import Any, Dict, List, Tuple
+from typing import Any, Dict, List, Tuple, Optional
 from transformers import (
     AutoTokenizer, 
     AutoModelForCausalLM, 
-    BitsAndBytesConfig
+    BitsAndBytesConfig,
+    LogitsProcessorList,
+    RepetitionPenaltyLogitsProcessor,
+    TemperatureLogitsWarper,
+    TopPLogitsWarper,
 )
 import warnings
 
@@ -63,32 +67,19 @@ def load_model(model_name: str, force_eager: bool = False) -> Tuple[Any, Any]:
     return model, tokenizer
 
 
-def __choose_by_top_p(logits: torch.Tensor, top_p: float = 0.9) -> torch.Tensor:
-    """
-    Выбор самых вероятных токенов с суммарной вероятностью не более `top_p`.
-    ---
-
-    Args:
-        logits (torch.Tensor): Логиты от нейронной сети.
-        top_p (float, optional): Суммарная пороговая вероятность. <b>Defaults to 0.9</b>.
-
-    Returns:
-        torch.Tensor: Уменьшенный тензор с токенами.
-    """
-    sorted_logits, sorted_indices = torch.sort(logits, descending=True)
-    cumulative_probs = torch.cumsum(torch.softmax(sorted_logits, dim=-1), dim=-1)
-
-    sorted_indices_to_remove = cumulative_probs > top_p
-    sorted_indices_to_remove[..., 1:] = sorted_indices_to_remove[..., :-1].clone()
-    sorted_indices_to_remove[..., 0] = 0
-
-    indices_to_remove = sorted_indices_to_remove.scatter(1, sorted_indices, sorted_indices_to_remove)
-    logits = logits.masked_fill(indices_to_remove, float('-inf'))
-    return logits
-
-
-def generate_step_by_step(model: Tuple[Any, Any], prompt: str, collector: LayerOutputCollector,
-                           max_new_tokens: int = 50, temperature: float = 0.7, top_p: float = 0.9) -> Tuple[str, List]:
+def generate_step_by_step(
+        model: Tuple[Any, Any], 
+        prompt: str,
+        collector: LayerOutputCollector,
+        max_new_tokens:int          = 50,
+        temperature: float          = 0.7,
+        top_p: float                = 0.9,
+        repetition_penalty: float   = 1.1,
+        do_sample: bool             = True,
+        eos_token_id: Optional[int] = None,
+        pad_token_id: Optional[int] = None,
+        collect_attention: bool     = True,
+    ) -> Tuple[str, List]:
     """
     Генерация ответа моделью со сбором данных.
     ---
@@ -100,11 +91,21 @@ def generate_step_by_step(model: Tuple[Any, Any], prompt: str, collector: LayerO
         max_new_tokens (int, optional): Максимальная длина ответа. <b>Defaults to 50</b>.
         temperature (float, optional): Температура генерации для детерменированности ответаов. <b>Defaults to 0.7</b>.
         top_p (float, optional): Суммарная вероятность токенов при выборке в ответе. <b>Defaults to 0.9</b>.
+        repetition_penalty (float, optional): Штраф за повторения. Defaults to 1.0.
+        do_sample (bool, optional): Семплирование или жадный поиск. Defaults to True.
+        eos_token_id (int, optional): ID токена конца строки.
+        pad_token_id (int, optional): ID токена паддинга.
+        collect_attention (bool, optional): Флаг сбора внимания или оптимизации MSA блоков.
 
     Returns:
-        Tuple[str, Dict]: Ответ модели на промпт и словарь с активациями слоёв по токенам.
+        Tuple[str, Dict]: Ответ модели на промпт и список словарей с активациями слоёв по токенам.
     """
     lm, tokenizer = model
+
+    if eos_token_id is None:
+        eos_token_id = tokenizer.eos_token_id
+    if pad_token_id is None:
+        pad_token_id = tokenizer.pad_token_id
 
     inputs = tokenizer(prompt, return_tensors="pt")
     device = next(lm.parameters()).device
@@ -114,39 +115,71 @@ def generate_step_by_step(model: Tuple[Any, Any], prompt: str, collector: LayerO
     if attention_mask is not None:
         attention_mask = attention_mask.to(device)
 
+    processors = LogitsProcessorList()
+
+    if repetition_penalty != 1.0:
+        processors.append(
+            RepetitionPenaltyLogitsProcessor(repetition_penalty)
+        )
+
+    if temperature != 1.0:
+        processors.append(
+            TemperatureLogitsWarper(temperature)
+        )
+
+    if top_p < 1.0:
+        processors.append(
+            TopPLogitsWarper(top_p)
+        )
+
     activations_per_token = []
     past_key_values = None
+    model_input_ids = input_ids
 
     with torch.no_grad():
         for step in range(max_new_tokens):
             collector.clear()
 
+            if collect_attention or position_ids is None:
+                position_ids = None
+                model_input_ids = input_ids
+            else:
+                position_ids = attention_mask.long().cumsum(-1) - 1
+                position_ids = position_ids[:, -model_input_ids.shape[1]:]
+
             outputs = lm(
-                input_ids=input_ids,
+                input_ids=model_input_ids,
                 attention_mask=attention_mask,
+                position_ids=position_ids,
                 return_dict=True,
+                output_attentions=True,
+                use_cache=not collect_attention,
                 past_key_values=past_key_values
             )
             past_key_values = outputs.past_key_values
 
             step_activations = {
-                layer: act.clone() for layer, act in collector.outputs.items()
+                layer: act.detach().clone() for layer, act in collector.outputs.items()
             }
             activations_per_token.append(step_activations)
 
-            logits = outputs.logits[:, -1, :] / temperature
+            logits = outputs.logits[:, -1, :]
 
-            if top_p < 1.0:
-                logits = __choose_by_top_p(logits, top_p)
+            logits = processors(input_ids, logits)
 
-            probs = torch.softmax(logits, dim=-1)
-            next_token = torch.multinomial(probs, num_samples=1)
+            if do_sample:
+                probs = torch.softmax(logits, dim=-1)
+                next_token = torch.multinomial(probs, num_samples=1)
+            else:
+                next_token = torch.argmax(logits, dim=-1,keepdim=True)
 
             input_ids = torch.cat([input_ids, next_token], dim=-1)
-            if attention_mask is not None:
-                attention_mask = torch.cat([attention_mask, torch.ones((1, 1), device=device)], dim=-1)
+            model_input_ids = next_token
+            attention_mask = torch.cat(
+                [attention_mask, attention_mask.new_ones((attention_mask.size(0), 1))], dim=-1
+            )
 
-            if next_token.item() == tokenizer.eos_token_id:
+            if next_token.item() == eos_token_id:
                 break
 
     return tokenizer.decode(input_ids[0], skip_special_tokens=True), activations_per_token
