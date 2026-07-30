@@ -19,10 +19,7 @@ def shannon_entropy(tensor: torch.Tensor, device: str = "cpu") -> float:
     mask = probs > 0
     log_tensor = torch.where(mask, torch.log2(probs), torch.zeros_like(probs))
 
-    return (-1) * torch.dot(
-        probs,
-        log_tensor
-    ).item()
+    return (-1) * torch.sum(probs * log_tensor, dim=-1)
 
 
 def attention_rollout(tensor: torch.Tensor, device: str = "cpu", alpha: float = 0.5,) -> torch.Tensor:
@@ -59,6 +56,6 @@ def attention_rollout(tensor: torch.Tensor, device: str = "cpu", alpha: float = 
         torch.mul((1 - alpha), identity),
     )
 
-    attention_map = torch.linalg.multi_dot(list(tensor_residuals))
+    attention_map = torch.linalg.multi_dot([tensor_residuals[i] for i in range(L)])
 
-    return attention_map[0, :]
+    return attention_map
