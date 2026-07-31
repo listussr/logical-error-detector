@@ -10,12 +10,34 @@ class ModelEvaluator:
     def __init__(
             self,
             model:             Tuple[Any, Any],
-            cosine_threshold:  float = 0.7,
-            entropy_threshold: float = 0.5,
+            cosine_threshold:  float = 0.5,
+            entropy_threshold: float = 2,
             max_new_tokens:    int   = 50,
             temperature:       float = 0.7,
             top_p:             float = 0.9,
         ):
+        """
+        Оценщик генерации по промпту.
+        ---
+
+        Класс собирает:
+         1) скрытые состояния полносвязных слоёв для каджого токена,
+         2) матрицы внимания для каждого токена,
+         3) логиты модели для каждого токена.
+
+        Далее собранные данные анализируются с использованием соответствующих операций:
+         1) косинусное сходство векторов,
+         2) развертка внимания,
+         3) энтропия Шэннона при выборе нового токена.
+
+        Args:
+            model (Tuple[Any, Any]): Языковая модель с токенизатором - выход функции `src.analyzers.tools.load_model()`. 
+            cosine_threshold (float, optional): Порог косинусного сходства. Defaults to 0.5.
+            entropy_threshold (float, optional): Порог энтропии Шэннона. Defaults to 2.
+            max_new_tokens (int, optional): Максимальное число токенов генерации. Defaults to 50.
+            temperature (float, optional): Температура генерации. Defaults to 0.7.
+            top_p (float, optional): Максимальная сумма наибольших вероятностей. Defaults to 0.9.
+        """
         self.model              = model
         self._cosine_threshold  = cosine_threshold
         self._entropy_threshold = entropy_threshold
@@ -42,7 +64,7 @@ class ModelEvaluator:
         self._attention_layers  = attention_layers
         self._mlp_layers        = mlp_layers
         self._lm_head_layer     = lm_head_layer
-        self._evaluating_layers = attention_layers + mlp_layers + [lm_head_layer]
+        self._evaluating_layers = mlp_layers + [lm_head_layer] #+ attention_layers
 
     def __evaluate_entropy(self, lm_head_outputs: List[torch.Tensor]) -> List[float]:
         """
@@ -195,15 +217,20 @@ class ModelEvaluator:
         if len(self._evaluating_layers) == 0:
             raise RuntimeError("Call `set_layers()` method before evaluating prompt")
 
-        collector = LayerOutputCollector(self.model, self._evaluating_layers)
+        collector = LayerOutputCollector(
+            self.model,
+            self._attention_layers,
+            self._mlp_layers,
+            self._lm_head_layer
+        )
 
         response, model_states = generate_step_by_step(
-            model=self.model,
-            prompt=prompt,
-            collector=collector,
-            max_new_tokens=self._max_new_tokens,
-            temperature=self._temperature,
-            top_p=self._top_p,
+            model          = self.model,
+            prompt         = prompt,
+            collector      = collector,
+            max_new_tokens = self._max_new_tokens,
+            temperature    = self._temperature,
+            top_p          = self._top_p,
         )
 
         lm_head_result, mlp_hidden_states, attention_matrices = self.__collect_layers_results(model_states)

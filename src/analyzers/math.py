@@ -22,40 +22,51 @@ def shannon_entropy(tensor: torch.Tensor, device: str = "cpu") -> float:
     return (-1) * torch.sum(probs * log_tensor, dim=-1)
 
 
-def attention_rollout(tensor: torch.Tensor, device: str = "cpu", alpha: float = 0.5,) -> torch.Tensor:
+def attention_rollout(
+    tensor: torch.Tensor,
+    device: str           = "cpu",
+    alpha: float          = 0.5,
+    sink_tokens: int      = 2,
+    sink_threshold: float = 0.0,
+) -> torch.Tensor:
     """
-    Развертывание внимания с голов внимания.
+    Развертывание внимания с коррекцией attention sink.
     ---
 
-    Тензоры в формате: L x H x W x Hd,<br>
-    где L - количество слоёв,<br>
-        H и W - размеры матрица внимания,<br>
-        Hd - количество голов внимания по слою.
-
-
     Args:
-        tensor (torch.Tensor): Тензор с вниманием со всех голов.
-        device (str, optional): Вычислительное устройство. <b>Defaults to "cpu"</b>.
-        tensor (float): Коэффицент для работы с остаточным соединением блоков. <b>Defaults to 0.5</b>.
+        tensor (torch.Tensor): L x N x N x Hd.
+        device (str, optional): Вычислительное устройство.
+        alpha (float, optional): Вес содержательного внимания против identity (residual). Defaults to 0.5.
+        sink_tokens (int, optional): Число начальных позиций, считающихся sink. Defaults to 1.
+        sink_threshold (float, optional): Порог для дополнительного среза sink-столбца перед перенормировкой. Defaults to 0.0.
 
     Returns:
-        torch.Tensor: Усредненный тензор.
+        torch.Tensor: Rollout-матрица N x N.
     """
-
     if len(tensor.shape) != 4:
         raise ValueError("Incorrect attention tensor's shape")
 
     tensor = tensor.to(device)
     L, N, _, H = tensor.shape
 
-    tensor_mean = torch.mean(tensor, dim=-1)
-    identity = torch.eye(N, device=device).unsqueeze(0)
+    tensor_mean = torch.mean(tensor, dim=-1)  # L x N x N
+    identity = torch.eye(N, device=device)
+    rollout = torch.eye(N, device=device)
 
-    tensor_residuals = torch.add(
-        torch.mul(alpha, tensor_mean),
-        torch.mul((1 - alpha), identity),
-    )
+    for layer in tensor_mean:
+        layer = layer.clone()
 
-    attention_map = torch.linalg.multi_dot([tensor_residuals[i] for i in range(L)])
+        if sink_tokens > 0:
+            sink_mass = layer[:, :sink_tokens].sum(dim=-1, keepdim=True)
+            mask = (sink_mass.squeeze(-1) > sink_threshold)
+            layer[mask, :sink_tokens] = 0.0
+            row_sum = layer.sum(dim=-1, keepdim=True)
+            row_sum = torch.where(row_sum > 0, row_sum, torch.ones_like(row_sum))
+            layer = layer / row_sum
 
-    return attention_map
+        layer = alpha * layer + (1 - alpha) * identity
+        layer = layer / layer.sum(dim=-1, keepdim=True)
+
+        rollout = layer @ rollout
+
+    return rollout

@@ -6,7 +6,7 @@ class LayerOutputCollector:
     Сборщиков выходов слоёв нейронной сети.
     ---
     """
-    def __init__(self, model: Tuple[Any, Any], layers: Tuple[str]):
+    def __init__(self, model: Tuple[Any, Any], attention_layers: Tuple[str], mlp_layers: Tuple[str], lm_head: str):
         """
         Сборщик выходов слоёв нейронной сети.
         ---
@@ -18,9 +18,15 @@ class LayerOutputCollector:
         Raises:
             ValueError: _description_
         """
-        self._layers_outputs = {}
+        self._layers_outputs  = {}
         self._model_structure = [name for name, _ in model[0].named_modules()]
-        self._handles = []
+        self._handles         = []
+
+        self._attention_layers = attention_layers
+        self._mlp_layers       = mlp_layers
+        self._lm_head          = lm_head
+
+        layers = self._mlp_layers + [self._lm_head] #+ self._attention_layers
 
         for layer in layers:
             if layer not in self._model_structure:
@@ -46,10 +52,10 @@ class LayerOutputCollector:
         def hook(module, input, output):
             if module_name == "lm_head":
                 self._layers_outputs[module_name] = output[:, -1, :].detach().cpu()
+
             elif isinstance(output, tuple):
-                self._layers_outputs[f"{module_name}_output"] = output[0].detach().cpu()
-                if len(output) > 1 and output[1] is not None:
-                    self._layers_outputs[f"{module_name}_weights"] = output[1].detach().cpu()
+                self._layers_outputs[module_name] = output[0].detach().cpu()
+
             else:
                 self._layers_outputs[module_name] = output.detach().cpu()
         return hook

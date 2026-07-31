@@ -35,10 +35,10 @@ def load_model(model_name: str, force_eager: bool = False) -> Tuple[Any, Any]:
 
     if cuda_available:
         quantization_config = BitsAndBytesConfig(
-            load_in_4bit=True,
-            bnb_4bit_compute_dtype=torch.float16,
-            bnb_4bit_use_double_quant=True,
-            bnb_4bit_quant_type="nf4",
+            load_in_4bit              = True,
+            bnb_4bit_compute_dtype    = torch.float16,
+            bnb_4bit_use_double_quant = True,
+            bnb_4bit_quant_type       = "nf4",
         )
         torch_dtype = torch.float16
     else:
@@ -110,6 +110,7 @@ def generate_step_by_step(
     inputs = tokenizer(prompt, return_tensors="pt")
     device = next(lm.parameters()).device
     input_ids = inputs["input_ids"].to(device)
+    prompt_length = input_ids.shape[1]
 
     attention_mask = inputs.get("attention_mask", None)
     if attention_mask is not None:
@@ -140,7 +141,7 @@ def generate_step_by_step(
         for step in range(max_new_tokens):
             collector.clear()
 
-            if collect_attention or position_ids is None:
+            if collect_attention:
                 position_ids = None
                 model_input_ids = input_ids
             else:
@@ -148,19 +149,30 @@ def generate_step_by_step(
                 position_ids = position_ids[:, -model_input_ids.shape[1]:]
 
             outputs = lm(
-                input_ids=model_input_ids,
-                attention_mask=attention_mask,
-                position_ids=position_ids,
-                return_dict=True,
-                output_attentions=True,
-                use_cache=not collect_attention,
-                past_key_values=past_key_values
+                input_ids         = model_input_ids,
+                attention_mask    = attention_mask,
+                position_ids      = position_ids,
+                return_dict       = True,
+                output_attentions = collect_attention,
+                use_cache         = not collect_attention,
+                past_key_values   = past_key_values
             )
             past_key_values = outputs.past_key_values
+
+            if len(outputs.attentions) != len(collector._attention_layers):
+                raise RuntimeError("Amount of attention layers doesn't equal to real amount of layers")
 
             step_activations = {
                 layer: act.detach().clone() for layer, act in collector.outputs.items()
             }
+            if outputs.attentions is not None:
+                for layer_name, attn in zip(
+                    collector._attention_layers,
+                    outputs.attentions
+                ):
+                    step_activations[f"{layer_name}_weights"] = (
+                        attn.detach().cpu()
+                    )
             activations_per_token.append(step_activations)
 
             logits = outputs.logits[:, -1, :]
@@ -182,7 +194,7 @@ def generate_step_by_step(
             if next_token.item() == eos_token_id:
                 break
 
-    return tokenizer.decode(input_ids[0], skip_special_tokens=True), activations_per_token
+    return tokenizer.decode(input_ids[0, prompt_length:], skip_special_tokens=True), activations_per_token
 
 
 def generate(model: Tuple[Any, Any], prompt: str, max_new_tokens: int = 50,
