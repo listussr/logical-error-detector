@@ -1,7 +1,7 @@
 import torch
 from typing import Any, Dict, List, Tuple, Union
 
-from src.analyzers.math import attention_rollout, shannon_entropy
+from src.analyzers.math import attention_rollout, shannon_entropy, attention_flow, attention_flow_relative
 from src.analyzers.tools import generate_step_by_step
 from src.analyzers.hooks import LayerOutputCollector
 
@@ -64,7 +64,42 @@ class ModelEvaluator:
         self._attention_layers  = attention_layers
         self._mlp_layers        = mlp_layers
         self._lm_head_layer     = lm_head_layer
+        #self._value_layers      = self._find_value_layers()
         self._evaluating_layers = mlp_layers + [lm_head_layer] #+ attention_layers
+
+    def __evaluate_attention_flow(self, attention_matrices: List[Dict]) -> List[torch.Tensor]:
+        """
+        Оценка внимания без rollout через граф внимания.
+        ---
+
+        Необходимо для борьбы с sink эффектом при последующей визуализации.
+
+        Args:
+            attention_matrices (List[Dict]): Список матриц внимания по слоям.
+
+        Returns:
+            List[torch.Tensor]: Список внимания для каждого токена.
+        """
+        flows_per_step = []
+
+        for step_matrices in attention_matrices:
+            layer_tensors = []
+            for layer in self._attention_layers:
+                attn_key = f"{layer}_weights"
+                if attn_key not in step_matrices:
+                    continue
+                matrix = step_matrices[attn_key][0]
+                matrix = matrix.permute(1, 2, 0)
+                layer_tensors.append(matrix)
+
+            if len(layer_tensors) != len(self._attention_layers):
+                continue
+
+            stacked = torch.stack(layer_tensors, dim=0)
+            flow_map = attention_flow_relative(stacked)
+            flows_per_step.append(flow_map)
+
+        return flows_per_step
 
     def __evaluate_entropy(self, lm_head_outputs: List[torch.Tensor]) -> List[float]:
         """
@@ -155,7 +190,7 @@ class ModelEvaluator:
                 continue
 
             stacked = torch.stack(layer_tensors, dim=0)     # (L, N, N, Hd)
-            rollout_map = attention_rollout(stacked, alpha=0.5)
+            rollout_map = attention_rollout(stacked)#, alpha=0.5)
             rollouts_per_step.append(rollout_map)
 
         return rollouts_per_step
@@ -190,6 +225,7 @@ class ModelEvaluator:
                 attn_key = f"{layer}_weights"
                 if attn_key in token_gen_states:
                     attn_dict[attn_key] = token_gen_states[attn_key].clone()
+
             if attn_dict:
                 attention_matrices.append(attn_dict)
         
@@ -236,7 +272,7 @@ class ModelEvaluator:
         lm_head_result, mlp_hidden_states, attention_matrices = self.__collect_layers_results(model_states)
         entropy_series = self.__evaluate_entropy(lm_head_result)
         cosine_similarities = self.__evaluate_cosine_similarities(mlp_hidden_states)
-        attentions = self.__evaluate_attention_rollout(attention_matrices)
+        attentions = self.__evaluate_attention_flow(attention_matrices)
 
         collector.remove_hooks()
 

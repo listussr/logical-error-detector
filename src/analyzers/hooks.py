@@ -6,7 +6,14 @@ class LayerOutputCollector:
     Сборщиков выходов слоёв нейронной сети.
     ---
     """
-    def __init__(self, model: Tuple[Any, Any], attention_layers: Tuple[str], mlp_layers: Tuple[str], lm_head: str):
+    def __init__(
+            self,
+            model: Tuple[Any, Any],
+            attention_layers: Tuple[str],
+            mlp_layers: Tuple[str], 
+            #value_layers: Tuple[str],
+            lm_head: str
+        ):
         """
         Сборщик выходов слоёв нейронной сети.
         ---
@@ -25,6 +32,7 @@ class LayerOutputCollector:
         self._attention_layers = attention_layers
         self._mlp_layers       = mlp_layers
         self._lm_head          = lm_head
+        #self._value_layers     = value_layers
 
         layers = self._mlp_layers + [self._lm_head] #+ self._attention_layers
 
