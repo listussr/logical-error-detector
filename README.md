@@ -53,7 +53,7 @@ rollout/flow) и визуализация — для поиска мест в о
 ## Установка
  
 ```bash
-git clone https://github.com/listussr/logical-error-detector.git
+git clone (https://github.com/listussr/logical-error-detector.git)
 cd logical-error-detector
  
 python3.10 -m venv venv
@@ -122,7 +122,8 @@ src/
 │   ├── model_evaluation.py   # ModelEvaluator — оркестрация сбора и анализа
 │   └── tools.py               # load_model, generate_step_by_step, generate
 └── visualizers/
-    └── visualize.py           # визуализации на Plotly / Matplotlib+Seaborn
+    ├── theme.py               # палитра, шрифты, цветовые шкалы, подписи токенов
+    └── visualize.py           # визуализации на Plotly
 ```
  
 ## Как это работает
@@ -226,17 +227,33 @@ $<1$ — меньше ожидаемого. Именно эта версия д�
  
 | Функция | Что показывает |
 |---|---|
-| `visualize_entropy` | Линия энтропии по шагам генерации с порогом и подсветкой выбросов |
+| `visualize_entropy` | Линия энтропии по шагам генерации с порогом, подсветкой выбросов и отметкой максимума |
 | `visualize_hidden_states` | Косинусное сходство по каждому отслеживаемому MLP-слою, сетка подграфиков |
-| `visualize_attention_rollout` | Тепловая карта rollout N×N для последнего шага |
+| `visualize_attention_rollout` | Тепловая карта rollout N×N для выбранного шага (`step=-1` — последний) |
 | `visualize_attention_flow` | Тепловая карта flow по всем шагам генерации (строки — сгенерированные токены, столбцы — токены контекста) |
-| `visualize_attention_flow_step` | Столбчатая диаграмма flow для одного шага генерации |
+| `visualize_attention_flow_step` | Столбчатая диаграмма flow для одного шага; топ-`top_k` токенов выделены и подписаны |
  
-Для `attention_flow_relative` при заметном разбросе значений (сильно
-выше/ниже 1.0) рекомендуется diverging-палитра с
-`color_continuous_midpoint=1.0` (например `RdBu_r`) вместо
-последовательной `Blues`, чтобы визуально различать "выше нормы" и
-"ниже нормы".
+Общее для всех функций:
+
+- возвращают `plotly.graph_objects.Figure`; `show=False` отключает
+  автопоказ — удобно для `fig.write_html(...)` или доработки графика;
+- оформление (палитра, шрифты, цветовые шкалы, чистка служебных
+  BPE-символов `Ġ`/`Ċ`/`▁` в подписях) вынесено в
+  `src/visualizers/theme.py`; тема регистрируется в Plotly локально и
+  не меняет `pio.templates.default`;
+- подписи токенов на осях автоматически прореживаются на длинных
+  последовательностях, чтобы не сливаться друг с другом;
+- тепловые карты строятся на числовых осях с подписями через
+  `tickvals`/`ticktext` — повторяющиеся токены не схлопываются в одну
+  категорию, как это происходит при `px.imshow(x=tokens)`.
+
+`visualize_attention_flow` и `visualize_attention_flow_step` сами
+определяют, relative перед ними метрика или абсолютная (абсолютный
+max-flow не превышает 1, relative — может): для relative берётся
+diverging-палитра с нейтральной точкой `1.0` и симметричным
+диапазоном — "выше нормы" и "ниже нормы" видно сразу; для абсолютной —
+последовательная. Поведение задаётся явно параметром
+`relative=True/False`.
  
 ## Конфигурация модели
  
@@ -281,5 +298,3 @@ flash-attention реализации их не отдают).
   более точную альтернативу entropy-эвристике для отсева sink-голов.
 - Кеширование `uniform_causal_attention` / бейзлайн-flow по форме
   тензора.
-- Diverging-палитра по умолчанию для `visualize_attention_flow` при
-  использовании relative-версии.
